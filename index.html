@@ -2772,8 +2772,12 @@ function ClassAssignmentApp() {
             setOriginalAssignment(data.originalAssignment || null);
             setNumClasses(data.numClasses || Object.keys(data.classes).length || 8);
             if (data.balanceGender !== undefined) setBalanceGender(data.balanceGender);
-            setHistory([JSON.parse(JSON.stringify(data.classes))]);
-            setHistoryIndex(0);
+            resetHistory(makeSnapshot(
+                data.classes,
+                data.numClasses || Object.keys(data.classes).length || 8,
+                data.balanceGender !== undefined ? data.balanceGender : true,
+                data.originalAssignment || null
+            ));
             setIsStarted(true);
             window.location.hash = '#workspace';
             console.log('🔁 직전 작업 자동 복원됨');
@@ -3145,41 +3149,50 @@ function ClassAssignmentApp() {
         return () => window.removeEventListener('keydown', handleKeyDown);
     }, [historyIndex, history]);
     
+    // 되돌리기 기록 한 칸: 배치와, 배치에 딸린 설정(반 수·성비 균형·수정표시 기준)을 함께 보관
+    function makeSnapshot(cls, count, balance, original) {
+        return JSON.parse(JSON.stringify({
+            classes: cls, numClasses: count, balanceGender: balance, originalAssignment: original
+        }));
+    }
+
+    // 새 명단을 불러왔을 때: 이전 명단으로 되돌아가지 않도록 기록을 새로 시작
+    function resetHistory(snapshot) {
+        setHistory([snapshot]);
+        setHistoryIndex(0);
+    }
+
+    // 현재 위치 뒤의 '다시 실행' 기록은 버리고 이어 붙인다 (최대 50칸)
+    function pushHistory(snapshot) {
+        const next = history.slice(0, historyIndex + 1);
+        next.push(snapshot);
+        if (next.length > 50) next.shift();
+        setHistory(next);
+        setHistoryIndex(next.length - 1);
+    }
+
     function addToHistory(newClasses) {
-        setHistory(prevHistory => {
-            // 현재 위치 이후의 히스토리 제거
-            const newHistory = prevHistory.slice(0, historyIndex + 1);
-            // 새 상태 추가
-            newHistory.push(JSON.parse(JSON.stringify(newClasses)));
-            
-            // 최대 50개까지만 저장
-            if (newHistory.length > 50) {
-                newHistory.shift();
-                setHistoryIndex(49); // 50개 제한 시 인덱스는 49
-            } else {
-                setHistoryIndex(prevIndex => prevIndex + 1);
-            }
-            
-            return newHistory;
-        });
+        pushHistory(makeSnapshot(newClasses, numClasses, balanceGender, originalAssignment));
     }
-    
+
+    function restoreHistory(index) {
+        const snap = JSON.parse(JSON.stringify(history[index]));
+        setHistoryIndex(index);
+        setClasses(snap.classes);
+        setNumClasses(snap.numClasses);
+        setBalanceGender(snap.balanceGender);
+        setOriginalAssignment(snap.originalAssignment);
+        setSelectedStudent(null);
+    }
+
     function undo() {
-        if (historyIndex > 0 && history.length > 0) {
-            const newIndex = historyIndex - 1;
-            setHistoryIndex(newIndex);
-            setClasses(JSON.parse(JSON.stringify(history[newIndex])));
-        }
+        if (historyIndex > 0 && history.length > 0) restoreHistory(historyIndex - 1);
     }
-    
+
     function redo() {
-        if (historyIndex < history.length - 1 && history.length > 0) {
-            const newIndex = historyIndex + 1;
-            setHistoryIndex(newIndex);
-            setClasses(JSON.parse(JSON.stringify(history[newIndex])));
-        }
+        if (historyIndex < history.length - 1 && history.length > 0) restoreHistory(historyIndex + 1);
     }
-    
+
     function handleSeparationFile(file) {
         if (!file) return;
         
@@ -3313,8 +3326,12 @@ function ClassAssignmentApp() {
                 console.log('💾 원래 배치:', data.originalAssignment ? '있음' : '없음');
                 
                 // 히스토리 초기화
-                setHistory([JSON.parse(JSON.stringify(data.classes))]);
-                setHistoryIndex(0);
+                resetHistory(makeSnapshot(
+                    data.classes,
+                    data.numClasses || Object.keys(data.classes || {}).length || 8,
+                    data.balanceGender !== undefined ? data.balanceGender : balanceGender,
+                    data.originalAssignment || null
+                ));
                 setIsStarted(true);
                 
                 const studentCount = data.studentData ? data.studentData.length : 0;
@@ -3394,7 +3411,7 @@ ${!data.studentData ? '\n⚠️ 구버전 파일: 학생 데이터 없음 (분�
         URL.revokeObjectURL(url);
     }
     
-    function executeAssignment(dataToUse, classCount, shouldBalanceGender) {
+    function executeAssignment(dataToUse, classCount, shouldBalanceGender, keepHistory) {
         const data = dataToUse || studentData;
         const nClasses = classCount || numClasses || 8;
         const doBalance = shouldBalanceGender !== undefined ? shouldBalanceGender : balanceGender;
@@ -3496,8 +3513,11 @@ ${!data.studentData ? '\n⚠️ 구버전 파일: 학생 데이터 없음 (분�
 
         setClasses(newClasses);
         setOriginalAssignment(JSON.parse(JSON.stringify(newClasses)));
-        setHistory([JSON.parse(JSON.stringify(newClasses))]);
-        setHistoryIndex(0);
+        // 같은 명단을 다시 배치할 때(keepHistory)는 기록에 이어 붙여 직전 작업으로 되돌릴 수 있게 한다
+        const snapshot = makeSnapshot(newClasses, nClasses, doBalance, newClasses);
+        if (keepHistory && history.length > 0) pushHistory(snapshot);
+        else resetHistory(snapshot);
+        setSelectedStudent(null);
         return true;
     }
 
@@ -3506,8 +3526,8 @@ ${!data.studentData ? '\n⚠️ 구버전 파일: 학생 데이터 없음 (분�
             alert('❌ 먼저 학생 데이터를 업로드해주세요!');
             return;
         }
-        if (executeAssignment(studentData, numClasses, balanceGender)) {
-            alert('🎯 성적 및 성비 균형 ㄹ자 배치가 완료되었습니다!');
+        if (executeAssignment(studentData, numClasses, balanceGender, true)) {
+            alert('🎯 성적 및 성비 균형 ㄹ자 배치가 완료되었습니다!\n\n이전 배치로 돌아가려면 「되돌리기」를 누르세요.');
         }
     }
 
@@ -3822,6 +3842,7 @@ ${!data.studentData ? '\n⚠️ 구버전 파일: 학생 데이터 없음 (분�
             if (areSeparationPair(studentA, other)) {
                 return {
                     conflict: true,
+                    side: 'selected',
                     reason: `${studentA.성명}(${studentA.학번})과(와) ${other.성명}(${other.학번})이(가) ${classB}반에서 함께 편성됩니다 (분리 대상)`
                 };
             }
@@ -3833,6 +3854,7 @@ ${!data.studentData ? '\n⚠️ 구버전 파일: 학생 데이터 없음 (분�
             if (areSeparationPair(studentB, other)) {
                 return {
                     conflict: true,
+                    side: 'candidate',
                     reason: `${studentB.성명}(${studentB.학번})과(와) ${other.성명}(${other.학번})이(가) ${classA}반에서 함께 편성됩니다 (분리 대상)`
                 };
             }
@@ -3840,84 +3862,56 @@ ${!data.studentData ? '\n⚠️ 구버전 파일: 학생 데이터 없음 (분�
         return { conflict: false };
     }
 
-    // 선택된 학생 기준 교체 가능 후보군 맵핑 (불이 들어올 학생 vs 분리 충돌로 불 꺼질 학생)
-    const swapCandidateMap = useMemo(() => {
-        if (!selectedStudent || !studentData || !classes) return {};
-        
-        const nonZeroSorted = studentData.filter(s => s.기준성적 > 0).sort((a, b) => b.기준성적 - a.기준성적);
-        const selScore = selectedStudent.기준성적;
-        const isSelZero = (selScore === 0);
-        const selIndex = nonZeroSorted.findIndex(s => s.학번 === selectedStudent.학번);
-
-        let allowedIds = new Set();
-        
-        if (isSelZero) {
-            // 0점 학생: 다른 반의 0점 학생이거나, 하위 8명
-            Object.values(classes).flat().forEach(s => {
-                if (s.기준성적 === 0 && s.현재분반 !== selectedStudent.현재분반) {
-                    allowedIds.add(s.id);
-                }
-            });
-            const bottom8 = nonZeroSorted.slice(-8);
-            bottom8.forEach(s => {
-                const cur = Object.values(classes).flat().find(c => c.학번 === s.학번);
-                if (cur && cur.현재분반 !== selectedStudent.현재분반) {
-                    allowedIds.add(cur.id);
-                }
-            });
-        } else if (selIndex !== -1) {
-            // 성적 > 0: 주변 8명 범위 (위 4, 아래 4 또는 가장자리 시 보정)
-            const maxAbove = selIndex;
-            const maxBelow = nonZeroSorted.length - 1 - selIndex;
-            let allowedAbove = 4;
-            let allowedBelow = 4;
-            if (maxAbove < 4) {
-                allowedAbove = maxAbove;
-                allowedBelow = Math.min(8 - allowedAbove, maxBelow);
-            } else if (maxBelow < 4) {
-                allowedBelow = maxBelow;
-                allowedAbove = Math.min(8 - allowedBelow, maxAbove);
-            }
-            
-            const startIdx = Math.max(0, selIndex - allowedAbove);
-            const endIdx = Math.min(nonZeroSorted.length - 1, selIndex + allowedBelow);
-            
-            for (let i = startIdx; i <= endIdx; i++) {
-                if (i === selIndex) continue;
-                const cand = nonZeroSorted[i];
-                const cur = Object.values(classes).flat().find(c => c.학번 === cand.학번);
-                if (cur && cur.현재분반 !== selectedStudent.현재분반) {
-                    allowedIds.add(cur.id);
-                }
-            }
-            
-            // 하위 8위 이내면 0점 학생과도 교체 허용
-            const rankFromBottom = nonZeroSorted.length - selIndex;
-            if (rankFromBottom <= 8) {
-                Object.values(classes).flat().forEach(s => {
-                    if (s.기준성적 === 0 && s.현재분반 !== selectedStudent.현재분반) {
-                        allowedIds.add(s.id);
-                    }
-                });
-            }
-        }
-        
+    // 교체 후보 규칙 (클릭과 끌어다 놓기가 함께 사용)
+    //  - 다른 반마다 성적이 가장 가까운 학생 1명 (N개 반이면 N-1명)
+    //  - 남녀공학은 같은 성별 중에서만
+    //  - 상대가 우리 반으로 오면 분리 충돌일 때는 그 반의 다음으로 가까운 학생
+    //  - 선택한 학생이 그 반에 갈 수 없으면 가장 가까운 학생에 '분리충돌' 표시
+    function buildSwapCandidates(selected) {
         const result = {};
-        for (const candId of allowedIds) {
-            const candidate = Object.values(classes).flat().find(s => s.id === candId);
-            if (!candidate) continue;
-            
-            const conflictCheck = checkSwapSeparationConflict(selectedStudent, candidate);
-            const scoreDiffVal = Math.abs((selectedStudent.기준성적 || 0) - (candidate.기준성적 || 0));
-            result[candId] = {
+        if (!selected || !classes) return result;
+        const sameGenderOnly = genderMode === 'coed';
+        const gap = s => Math.abs((s.기준성적 || 0) - (selected.기준성적 || 0));
+
+        Object.keys(classes).forEach(classNum => {
+            if (Number(classNum) === Number(selected.현재분반)) return;
+            const pool = (classes[classNum] || [])
+                .filter(s => !sameGenderOnly || s.성별 === selected.성별)
+                .sort((a, b) => gap(a) - gap(b) || String(a.학번).localeCompare(String(b.학번)));
+
+            let picked = null;
+            let conflict = null;
+            for (const candidate of pool) {
+                const check = checkSwapSeparationConflict(selected, candidate);
+                if (!check.conflict) { picked = candidate; conflict = null; break; }
+                if (!picked) { picked = candidate; conflict = check; }
+                if (check.side === 'selected') break;
+            }
+            if (!picked) return;
+
+            result[picked.id] = {
                 isCandidate: true,
-                hasConflict: conflictCheck.conflict,
-                conflictReason: conflictCheck.reason,
-                scoreDiff: scoreDiffVal.toFixed(1)
+                hasConflict: !!conflict,
+                conflictReason: conflict ? conflict.reason : undefined,
+                scoreDiff: gap(picked).toFixed(1)
             };
-        }
+        });
         return result;
-    }, [selectedStudent, studentData, classes, separations]);
+    }
+
+    // 선택된 학생 기준 교체 가능 후보군 맵핑 (불이 들어올 학생 vs 분리 충돌로 불 꺼질 학생)
+    const swapCandidateMap = useMemo(
+        () => buildSwapCandidates(selectedStudent),
+        [selectedStudent, classes, separations, genderMode]
+    );
+
+    // 교체 후보가 아닌 학생을 골랐을 때의 안내
+    function explainNotCandidate(selected, target) {
+        if (genderMode === 'coed' && selected.성별 !== target.성별) {
+            return '⚠️ 남녀공학에서는 성비를 유지하기 위해 같은 성별끼리만 교체할 수 있습니다.';
+        }
+        return '⚠️ 이 학생과는 교체할 수 없습니다.\n\n반마다 성적이 가장 가까운 한 명과 교체할 수 있습니다. 초록색 불(교체 가능)이 켜진 학생을 골라 주세요.';
+    }
 
     // 학생 카드 직접 클릭 핸들러 (인라인 맞교체)
     function handleStudentClick(student) {
@@ -3954,213 +3948,33 @@ ${!data.studentData ? '\n⚠️ 구버전 파일: 학생 데이터 없음 (분�
             return;
         }
         
-        // 5) 성적 범위 밖 (후보가 아닌 학생)
-        alert(`⚠️ 성적 차이가 커서 교체할 수 없습니다.\n\nㄹ자 균형 배치를 유지하기 위해 초록색 불(교체 가능)이 켜진 학생 중에서 선택해 주세요.`);
-    }
-    
-    function getRecommendations(student) {
-        // ㄹ자 배치 기준으로 정렬된 학생 목록
-        const allStudents = studentData.filter(s => s.기준성적 > 0)
-            .sort((a, b) => b.기준성적 - a.기준성적);
-        
-        // 현재 학생의 인덱스 찾기
-        const currentIndex = allStudents.findIndex(s => s.학번 === student.학번);
-        
-        // 성적 0인 학생의 경우: 0점이 아닌 학생들 중 하위 8명만 추천
-        if (currentIndex === -1) {
-            // 0점이 아닌 학생들만 필터링 후 성적순 정렬
-            const nonZeroStudents = Object.values(classes).flat()
-                .filter(s => s.현재분반 !== student.현재분반 && s.학번 !== student.학번 && s.기준성적 > 0)
-                .sort((a, b) => a.기준성적 - b.기준성적); // 오름차순: 낮은 성적부터
-            
-            // 하위 8명만 선택
-            const bottomEight = nonZeroStudents.slice(0, 8);
-            
-            return bottomEight.map((s, idx) => ({
-                student: s,
-                position: -(idx + 1), // 음수로 표시 (위쪽)
-                scoreDiff: Math.abs(student.기준성적 - s.기준성적)
-            }));
-        }
-        
-        const recommendations = [];
-        
-        // 위로 4명
-        for (let i = Math.max(0, currentIndex - 4); i < currentIndex; i++) {
-            const candidate = allStudents[i];
-            const currentStudent = Object.values(classes).flat().find(s => s.학번 === candidate.학번);
-            if (currentStudent && currentStudent.현재분반 !== student.현재분반) {
-                recommendations.push({
-                    student: currentStudent,
-                    position: i - currentIndex, // 음수 = 위
-                    scoreDiff: Math.abs(student.기준성적 - currentStudent.기준성적)
-                });
-            }
-        }
-        
-        // 아래로 4명
-        for (let i = currentIndex + 1; i <= Math.min(allStudents.length - 1, currentIndex + 4); i++) {
-            const candidate = allStudents[i];
-            const currentStudent = Object.values(classes).flat().find(s => s.학번 === candidate.학번);
-            if (currentStudent && currentStudent.현재분반 !== student.현재분반) {
-                recommendations.push({
-                    student: currentStudent,
-                    position: i - currentIndex, // 양수 = 아래
-                    scoreDiff: Math.abs(student.기준성적 - currentStudent.기준성적)
-                });
-            }
-        }
-        
-        return recommendations;
+        // 5) 후보가 아닌 학생
+        alert(explainNotCandidate(selectedStudent, student));
     }
     
     function handleCardSwap(draggedStudentId, targetStudentId) {
-        // 두 학생 찾기
-        let draggedStudent = null;
-        let targetStudent = null;
-        
-        for (const classNum in classes) {
-            const found1 = classes[classNum].find(s => s.id === draggedStudentId);
-            const found2 = classes[classNum].find(s => s.id === targetStudentId);
-            if (found1) draggedStudent = found1;
-            if (found2) targetStudent = found2;
-        }
-        
-        if (!draggedStudent || !targetStudent) {
-            console.error('❌ 학생을 찾을 수 없습니다');
-            console.error('드래그:', draggedStudentId, draggedStudent ? '찾음' : '못찾음');
-            console.error('타겟:', targetStudentId, targetStudent ? '찾음' : '못찾음');
+        const all = Object.values(classes).flat();
+        const draggedStudent = all.find(s => s.id === draggedStudentId);
+        const targetStudent = all.find(s => s.id === targetStudentId);
+        if (!draggedStudent || !targetStudent) return;
+        if (draggedStudent.현재분반 === targetStudent.현재분반) return; // 같은 반이면 무시
+
+        const info = buildSwapCandidates(draggedStudent)[targetStudent.id];
+        if (!info) {
+            // 후보가 아니어도 분리 충돌이면 그 이유를 먼저 알려 준다
+            const check = checkSwapSeparationConflict(draggedStudent, targetStudent);
+            alert(check.conflict
+                ? `🚫 [교체 불가 - 분리 대상 충돌]\n\n${check.reason}`
+                : explainNotCandidate(draggedStudent, targetStudent));
             return;
         }
-        
-        if (draggedStudent.현재분반 === targetStudent.현재분반) {
-            console.log('⚠️ 같은 반 학생끼리는 교체 불가');
-            return; // 같은 반이면 무시
-        }
-        
-        // 분리 규칙 충돌 검사
-        const dragConflict = checkSwapSeparationConflict(draggedStudent, targetStudent);
-        if (dragConflict.conflict) {
-            alert(`🚫 [교체 불가 - 분리 대상 충돌]\n\n${dragConflict.reason}\n\n분리 규칙을 지키기 위해 두 학생을 맞교체할 수 없습니다.`);
+        if (info.hasConflict) {
+            alert(`🚫 [교체 불가 - 분리 대상 충돌]\n\n${info.conflictReason}\n\n분리 규칙을 지키기 위해 이 학생과는 교체할 수 없습니다.`);
             return;
         }
-        
-        console.log(`🔄 교체 시도: ${draggedStudent.성명}(${draggedStudent.현재분반}반) ↔ ${targetStudent.성명}(${targetStudent.현재분반}반)`);
-        
-        // 0점이 아닌 학생들 성적순 정렬
-        const allStudents = studentData.filter(s => s.기준성적 > 0)
-            .sort((a, b) => b.기준성적 - a.기준성적);
-        
-        // 드래그한 학생이 0점인 경우
-        if (draggedStudent.기준성적 === 0) {
-            console.log('⚠️ 드래그 학생이 0점입니다:', draggedStudent.성명);
-            
-            // 타겟 학생도 0점이면 허용
-            if (targetStudent.기준성적 === 0) {
-                console.log('✅ 0점끼리 교체 - 허용');
-                // 0점끼리는 교체 가능
-            } else {
-                // 0점 학생은 0점이 아닌 학생 중 하위 8명하고만 교체 가능
-                const nonZeroSorted = allStudents; // 이미 내림차순 정렬됨
-                const targetIndex = nonZeroSorted.findIndex(s => s.학번 === targetStudent.학번);
-                const targetRankFromBottom = nonZeroSorted.length - targetIndex;
-                
-                console.log(`🔍 타겟 학생 "${targetStudent.성명}" 하위 순위:`, targetRankFromBottom);
-                console.log(`🔍 전체 0점 아닌 학생:`, nonZeroSorted.length + '명');
-                
-                if (targetRankFromBottom > 8) {
-                    console.error('❌ 0점 학생은 하위 8명하고만 교체 가능');
-                    console.error(`❌ "${targetStudent.성명}"은 하위 ${targetRankFromBottom}등입니다`);
-                    alert(`❌ 기준성적이 0인 학생은 0점이 아닌 학생 중 하위 8명하고만 교체할 수 있습니다.\n\n대상 학생 "${targetStudent.성명}"은 하위 ${targetRankFromBottom}등입니다.`);
-                    return;
-                }
-                
-                console.log(`✅ 하위 ${targetRankFromBottom}등 - 교체 허용`);
-            }
-        } else if (targetStudent.기준성적 === 0) {
-            console.log('⚠️ 타겟 학생이 0점입니다:', targetStudent.성명);
-            
-            // 0점이 아닌 학생이 0점 학생과 교체하려는 경우
-            const nonZeroSorted = allStudents;
-            const draggedIndex = nonZeroSorted.findIndex(s => s.학번 === draggedStudent.학번);
-            const draggedRankFromBottom = nonZeroSorted.length - draggedIndex;
-            
-            console.log(`🔍 드래그 학생 "${draggedStudent.성명}" 하위 순위:`, draggedRankFromBottom);
-            
-            if (draggedRankFromBottom > 8) {
-                console.error('❌ 0점 학생은 하위 8명하고만 교체 가능');
-                console.error(`❌ "${draggedStudent.성명}"은 하위 ${draggedRankFromBottom}등입니다`);
-                alert(`❌ 기준성적이 0인 학생은 0점이 아닌 학생 중 하위 8명하고만 교체할 수 있습니다.\n\n"${draggedStudent.성명}"은 하위 ${draggedRankFromBottom}등입니다.`);
-                return;
-            }
-            
-            console.log(`✅ 하위 ${draggedRankFromBottom}등 - 교체 허용`);
-        } else {
-            // ========================================
-            // 일반 학생: 유연한 8명 범위 확인
-            // ========================================
-            const draggedIndex = allStudents.findIndex(s => s.학번 === draggedStudent.학번);
-            const targetIndex = allStudents.findIndex(s => s.학번 === targetStudent.학번);
-            
-            console.log(`🔍 학번 검색: 드래그="${draggedStudent.학번}", 타겟="${targetStudent.학번}"`);
-            console.log(`🔍 allStudents 총 ${allStudents.length}명`);
-            console.log(`🔍 드래그 인덱스: ${draggedIndex}, 타겟 인덱스: ${targetIndex}`);
-            
-            if (draggedIndex === -1 || targetIndex === -1) {
-                console.error('❌ 성적 순위를 찾을 수 없습니다');
-                console.error('드래그 학생:', draggedStudent);
-                console.error('타겟 학생:', targetStudent);
-                console.error('allStudents 샘플:', allStudents.slice(0, 3));
-                
-                alert(`❌ 학생 데이터를 찾을 수 없습니다.\n\n드래그: ${draggedStudent.성명} (학번: ${draggedStudent.학번}, 성적: ${draggedStudent.기준성적})\n타겟: ${targetStudent.성명} (학번: ${targetStudent.학번}, 성적: ${targetStudent.기준성적})\n\nF12를 눌러 개발자 도구에서 상세 오류를 확인하세요.`);
-                return;
-            }
-            
-            console.log(`📊 드래그: ${draggedStudent.성명} (${draggedIndex + 1}등/${allStudents.length}명)`);
-            console.log(`📊 타겟: ${targetStudent.성명} (${targetIndex + 1}등/${allStudents.length}명)`);
-            
-            // 위/아래로 최대 몇 명까지 갈 수 있는지 계산
-            const maxAbove = draggedIndex; // 위로 갈 수 있는 최대 인원
-            const maxBelow = allStudents.length - 1 - draggedIndex; // 아래로 갈 수 있는 최대 인원
-            
-            let allowedAbove = 4;
-            let allowedBelow = 4;
-            
-            // 위로 4명이 안 되면, 부족한 만큼 아래로 더 허용
-            if (maxAbove < 4) {
-                allowedAbove = maxAbove;
-                allowedBelow = Math.min(8 - allowedAbove, maxBelow);
-                console.log(`📐 위쪽 부족 → 위 ${allowedAbove}명, 아래 ${allowedBelow}명`);
-            }
-            // 아래로 4명이 안 되면, 부족한 만큼 위로 더 허용
-            else if (maxBelow < 4) {
-                allowedBelow = maxBelow;
-                allowedAbove = Math.min(8 - allowedBelow, maxAbove);
-                console.log(`📐 아래쪽 부족 → 위 ${allowedAbove}명, 아래 ${allowedBelow}명`);
-            } else {
-                console.log(`📐 기본 범위 → 위 ${allowedAbove}명, 아래 ${allowedBelow}명`);
-            }
-            
-            const distance = targetIndex - draggedIndex;
-            
-            console.log(`📏 실제 거리: ${distance > 0 ? '아래로 ' + distance : '위로 ' + Math.abs(distance)}명`);
-            
-            // 범위 체크
-            if (distance < -allowedAbove || distance > allowedBelow) {
-                const totalAllowed = allowedAbove + allowedBelow;
-                console.error(`❌ 범위 초과: 허용(위${allowedAbove}/아래${allowedBelow}) vs 실제(${distance})`);
-                alert(`❌ 성적 순위 차이가 허용 범위를 벗어났습니다.\n\n허용 범위: 위로 ${allowedAbove}명, 아래로 ${allowedBelow}명 (총 ${totalAllowed}명)\n실제 거리: ${Math.abs(distance)}명`);
-                return;
-            }
-            
-            console.log(`✅ 범위 내 - 교체 허용`);
-        }
-        
-        // swapStudents 호출
-        console.log('✅ 교체 실행!');
         swapStudents(draggedStudent, targetStudent);
     }
-    
+
     function swapStudents(student1, student2) {
         const newClasses = JSON.parse(JSON.stringify(classes));
         const class1 = student1.현재분반;
@@ -5241,7 +5055,7 @@ ${!data.studentData ? '\n⚠️ 구버전 파일: 학생 데이터 없음 (분�
                         <button
                             onClick={() => {
                                 const next = !balanceGender;
-                                if (executeAssignment(studentData, numClasses, next)) setBalanceGender(next);
+                                if (executeAssignment(studentData, numClasses, next, true)) setBalanceGender(next);
                             }}
                             style={{
                                 padding: '9px 13px',
@@ -5277,8 +5091,7 @@ ${!data.studentData ? '\n⚠️ 구버전 파일: 학생 데이터 없음 (분�
                             onClick={() => {
                                 if (numClasses > 2) {
                                     const next = numClasses - 1;
-                                    setNumClasses(next);
-                                    executeAssignment(studentData, next, balanceGender);
+                                    if (executeAssignment(studentData, next, balanceGender, true)) setNumClasses(next);
                                 }
                             }}
                             disabled={numClasses <= 2}
@@ -5291,8 +5104,7 @@ ${!data.studentData ? '\n⚠️ 구버전 파일: 학생 데이터 없음 (분�
                             onClick={() => {
                                 if (numClasses < 20) {
                                     const next = numClasses + 1;
-                                    setNumClasses(next);
-                                    executeAssignment(studentData, next, balanceGender);
+                                    if (executeAssignment(studentData, next, balanceGender, true)) setNumClasses(next);
                                 }
                             }}
                             disabled={numClasses >= 20}
@@ -5592,7 +5404,7 @@ ${!data.studentData ? '\n⚠️ 구버전 파일: 학생 데이터 없음 (분�
                                 </span>
                             </div>
                             <div style={{ fontSize: '13px', color: '#cbd5e1', marginTop: '4px' }}>
-                                다른 반에서 <span style={{ color: '#34d399', fontWeight: '800' }}>초록색 불이 켜진 학생</span>을 클릭하면 즉시 맞교체됩니다. <span style={{ color: '#fca5a5' }}>(분리 규칙 충돌 학생은 불이 꺼져 선택 불가)</span>
+                                다른 반에서 <span style={{ color: '#34d399', fontWeight: '800' }}>초록색 불이 켜진 학생</span>을 클릭하면 즉시 맞교체됩니다. <span style={{ color: '#fca5a5' }}>(분리 규칙 충돌 학생은 불이 꺼져 선택 불가)</span> · 반마다 성적이 가장 가까운 한 명{genderMode === 'coed' ? ' (같은 성별)' : ''}이 표시됩니다.
                             </div>
                         </div>
                     </div>
@@ -5874,7 +5686,7 @@ ${!data.studentData ? '\n⚠️ 구버전 파일: 학생 데이터 없음 (분�
                                                     )}
                                                     {isCandEligible && (
                                                         <span style={{ fontSize: '10.5px', background: '#10b981', color: 'white', padding: '1px 6px', borderRadius: '4px', fontWeight: '800' }}>
-                                                            🔄 교체가능
+                                                            🔄 교체가능 · 차 {candInfo.scoreDiff}
                                                         </span>
                                                     )}
                                                     {isCandConflict && (
