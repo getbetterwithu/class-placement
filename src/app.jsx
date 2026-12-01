@@ -283,7 +283,8 @@ function DiagnosticModal({ onClose, onApplyScenario }) {
                                 : `${newGrade}${n_cls}01`;
 
                             const idValid = is5Digit ? sampleId.length === 5 : sampleId.length === 4;
-                            const isOk = countDiff <= 1 && (g_mode !== 'coed' || genderDiff <= 1) && avgSpread < 45 && idValid;
+                            const allPlaced = counts.reduce((a, b) => a + b, 0) === testStudents.length;
+                            const isOk = allPlaced && countDiff <= 1 && (g_mode !== 'coed' || genderDiff <= 1) && avgSpread < 45 && idValid;
                             if (isOk) passed++;
 
                             list.push({
@@ -594,21 +595,21 @@ function ClassAssignmentApp() {
     // 헤더 배열에서 각 목표 필드에 해당하는 '컬럼 인덱스'를 찾는다
     function mapHeaders(headers) {
         const normed = headers.map(normHeader);
+        const fields = Object.keys(COLUMN_SYNONYMS);
+        const aliasOf = f => COLUMN_SYNONYMS[f].map(normHeader);
         const mapping = {};
-        for (const field of Object.keys(COLUMN_SYNONYMS)) {
-            const aliases = COLUMN_SYNONYMS[field].map(normHeader);
-            let idx = -1;
-            // 1) 완전일치 우선
-            for (let i = 0; i < normed.length; i++) {
-                if (aliases.includes(normed[i])) { idx = i; break; }
-            }
-            // 2) 부분포함(완전일치 실패 시)
-            if (idx === -1) {
-                for (let i = 0; i < normed.length; i++) {
-                    if (normed[i] && aliases.some(a => normed[i].includes(a) || a.includes(normed[i]))) { idx = i; break; }
-                }
-            }
-            mapping[field] = idx;
+        // 1) 완전일치 우선 (모든 필드 먼저)
+        for (const field of fields) {
+            const aliases = aliasOf(field);
+            mapping[field] = normed.findIndex(h => aliases.includes(h));
+        }
+        // 2) 부분포함: 다른 필드가 완전일치로 차지한 열은 제외
+        //    (예: 성별 동의어 '성'이 '성명' 열을, 번호 동의어 '번'이 '학번' 열을 잘못 잡는 것 방지)
+        const taken = new Set(Object.values(mapping).filter(i => i !== -1));
+        for (const field of fields) {
+            if (mapping[field] !== -1) continue;
+            const aliases = aliasOf(field);
+            mapping[field] = normed.findIndex((h, i) => h && !taken.has(i) && aliases.some(a => h.includes(a) || a.includes(h)));
         }
         return mapping;
     }
@@ -715,9 +716,12 @@ function ClassAssignmentApp() {
                 const gIdx = det.mapping['성별'];
                 const maleCount = gIdx !== -1 ? rawRows.filter(r => normGender(r[gIdx]) === '남').length : 0;
                 const femaleCount = gIdx !== -1 ? rawRows.filter(r => normGender(r[gIdx]) === '여').length : 0;
-                let detectedGender = 'coed';
-                if (maleCount > 0 && femaleCount === 0) detectedGender = 'boys';
-                else if (femaleCount > 0 && maleCount === 0) detectedGender = 'girls';
+                // 남·여가 모두 있으면 공학, 빈칸 없이 전원이 같은 성별이면 단성.
+                // 그 외(성별 없음·일부 빈칸)는 판단하지 않고 교사가 고른 설정을 따른다.
+                let detectedGender = null;
+                if (maleCount > 0 && femaleCount > 0) detectedGender = 'coed';
+                else if (maleCount === rawRows.length) detectedGender = 'boys';
+                else if (femaleCount === rawRows.length) detectedGender = 'girls';
 
                 // 미리보기 모달 오픈 (분반은 사용자 확정 후)
                 setImportPreview({
@@ -801,12 +805,25 @@ function ClassAssignmentApp() {
             ? `\n📚 ${grades.join('·')}학년이 섞여 있어 낮은 학년(${targetGrade}학년)만 사용합니다.`
             : '';
 
-        // TODO(2026-11-14 오이지 점검 메모): 최소 학급 2반 지원 및 구반 자동 감지 복원
-        // 1) Math.max(..., 8) 하한선 때문에 6반 학교도 8반으로 강제 편성됨 -> 2반부터 가능하도록 완화
-        // 2) targetClasses = numClasses || detectedClasses || 2; 형태로 기본값 8 우선권 제거
-        // 3) UI 환경설정 슬라이더도 최소 2반부터 선택 가능하도록 조정 필요
-        const detectedClasses = Math.max(...targetRows.map(s => s.반), 8);
-        const targetClasses = numClasses || detectedClasses || 8;
+        // 남녀공학은 성별 필수: 빈칸 학생이 있으면 분반을 시작하지 않음
+        if (chosenGenderMode === 'coed') {
+            const noGender = targetRows.filter(s => !s.성별);
+            if (noGender.length) {
+                alert(`❌ 성별이 비어 있는 학생이 ${noGender.length}명 있어 분반할 수 없습니다.\n\n`
+                    + noGender.slice(0, 10).map(s => `${s.반}반 ${s.번호}번 ${s.성명}`).join('\n')
+                    + (noGender.length > 10 ? `\n… 외 ${noGender.length - 10}명` : '')
+                    + '\n\n파일에 성별(남/여)을 채운 뒤 다시 올려 주세요.\n남학교·여학교라면 「성별 구성」을 바꿔 주세요.');
+                return;
+            }
+        }
+
+        // 학급 수: 업로드 파일의 구반 최댓값을 그대로 감지 (2~20반 범위)
+        const MIN_CLASSES = 2, MAX_CLASSES = 20;
+        const detectedClasses = Math.max(...targetRows.map(s => s.반));
+        const targetClasses = Math.min(MAX_CLASSES, Math.max(MIN_CLASSES, detectedClasses || MIN_CLASSES));
+        const classMsg = detectedClasses > MAX_CLASSES
+            ? `\n⚠️ 파일에서 ${detectedClasses}반까지 확인됐지만 최대 ${MAX_CLASSES}반까지 지원하여 ${MAX_CLASSES}반으로 편성합니다.`
+            : (detectedClasses < MIN_CLASSES ? `\n⚠️ 최소 ${MIN_CLASSES}반부터 편성할 수 있어 ${MIN_CLASSES}반으로 시작합니다.` : '');
         const effectiveIdFormat = (targetClasses >= 10 || chosenIdFormat === '5digit') ? '5digit' : (chosenIdFormat === '4digit' ? '4digit' : (detectedClasses >= 10 ? '5digit' : '4digit'));
 
         // 3차: 기존 분반 로직이 기대하는 students 형태로 변환
@@ -841,7 +858,7 @@ function ClassAssignmentApp() {
         const warn = errors.length ? `\n\n⚠️ ${errors.length}개 행은 건너뜀 (F12로 확인)` : '';
         if (errors.length) console.warn('건너뛴 행:', errors);
         const gradeLabelStr = chosenGradeTransition === 'freshman' ? '신입생 배정' : (chosenGradeTransition === '1to2' ? (chosenSchoolType === 'high' ? '고1 → 고2' : '1학년 → 2학년') : (chosenSchoolType === 'high' ? '고2 → 고3' : '2학년 → 3학년'));
-        alert(`✅ ${students.length}명의 학생 데이터를 불러왔습니다! (${gradeLabelStr})` + mixedMsg + warn);
+        alert(`✅ ${students.length}명의 학생 데이터를 불러왔습니다! (${gradeLabelStr} · ${targetClasses}반 편성)` + mixedMsg + classMsg + warn);
     }
 
     useEffect(() => {
@@ -1118,19 +1135,27 @@ ${!data.studentData ? '\n⚠️ 구버전 파일: 학생 데이터 없음 (분�
 
         if (!data || data.length === 0) {
             console.warn('학생 데이터 없음');
-            return;
+            return false;
         }
 
         const newClasses = {};
         for (let i = 1; i <= nClasses; i++) newClasses[i] = [];
 
+        // 성비 균형 배치는 모든 학생의 성별이 필요: 빈칸 학생이 있으면 배치하지 않음(소실 방지)
+        if (doBalance) {
+            const noGender = data.filter(s => s.성별 !== '남' && s.성별 !== '여');
+            if (noGender.length) {
+                alert(`❌ 성별이 비어 있는 학생이 ${noGender.length}명 있어 남녀 성비를 맞춰 배치할 수 없습니다.\n\n`
+                    + noGender.slice(0, 10).map(s => `${s.구반 ?? ''}반 ${s.구번호 ?? ''}번 ${s.성명 || s.학생이름 || ''}`).join('\n')
+                    + (noGender.length > 10 ? `\n… 외 ${noGender.length - 10}명` : '')
+                    + '\n\n성별을 채운 파일을 다시 올려 주세요.');
+                return false;
+            }
+        }
+
         const hasGender = doBalance && data.some(s => s.성별 === '남') && data.some(s => s.성별 === '여');
 
         if (hasGender) {
-            // TODO(2026-11-14 오이지 점검 메모): 성별 빈칸 학생 소실 버그 방어 필요
-            // 1) s.성별이 '남'도 '여'도 아닌 학생(빈칸, 누락, 공백 등)은 males/females 어디에도 안 들어가서 소실됨!
-            // 2) unspecified 배열을 두고 성적순으로 분반에 균등 배정(또는 스네이크) 처리 필요
-            // 3) 완료 시점 안전 검증: Object.values(newClasses).flat().length === data.length 일치 확인 필수
             // 남녀 성비 균등 분반: 남학생 순방향 ㄹ자 + 여학생 역방향 ㄹ자 교차
             const males = data.filter(s => s.성별 === '남');
             const females = data.filter(s => s.성별 === '여');
@@ -1195,10 +1220,19 @@ ${!data.studentData ? '\n⚠️ 구버전 파일: 학생 데이터 없음 (분�
             });
         }
 
+        // 안전 검증: 입력 인원 === 배정 인원 (한 명이라도 빠지면 결과를 반영하지 않음)
+        const assignedCount = Object.values(newClasses).reduce((sum, arr) => sum + arr.length, 0);
+        if (assignedCount !== data.length) {
+            console.error('배정 인원 불일치', { input: data.length, assigned: assignedCount });
+            alert(`❌ 배정 중 인원이 맞지 않습니다 (입력 ${data.length}명 / 배정 ${assignedCount}명).\n\n성적·성별 칸에 이상한 값이 없는지 확인해 주세요.`);
+            return false;
+        }
+
         setClasses(newClasses);
         setOriginalAssignment(JSON.parse(JSON.stringify(newClasses)));
         setHistory([JSON.parse(JSON.stringify(newClasses))]);
         setHistoryIndex(0);
+        return true;
     }
 
     function doLShapeAssignment() {
@@ -1206,8 +1240,9 @@ ${!data.studentData ? '\n⚠️ 구버전 파일: 학생 데이터 없음 (분�
             alert('❌ 먼저 학생 데이터를 업로드해주세요!');
             return;
         }
-        executeAssignment(studentData, numClasses, balanceGender);
-        alert('🎯 성적 및 성비 균형 ㄹ자 배치가 완료되었습니다!');
+        if (executeAssignment(studentData, numClasses, balanceGender)) {
+            alert('🎯 성적 및 성비 균형 ㄹ자 배치가 완료되었습니다!');
+        }
     }
 
     // 1초 만에 가상 샘플 데이터로 시작하기 (체험 모드)
@@ -2049,7 +2084,14 @@ ${!data.studentData ? '\n⚠️ 구버전 파일: 학생 데이터 없음 (분�
                     const targetGrade = gradeSet.length ? gradeSet[0] : 1;
                     const targetCount = allExtracted.filter(s => (s.학년 || 1) === targetGrade).length;
                     const mixed = gradeSet.length > 1;
-                    const ready = missingRequired.length === 0;
+                    // 남녀공학은 성별이 필수: 성별 열이 없거나 빈칸 학생이 있으면 분반 불가
+                    const isCoed = (pv.previewGenderMode || genderMode) === 'coed';
+                    if (isCoed && pv.mapping['성별'] === -1) missingRequired.push('성별');
+                    const noGenderRows = isCoed && pv.mapping['성별'] !== -1
+                        ? allExtracted.filter(s => (s.학년 || 1) === targetGrade && !normGender(s.성별))
+                        : [];
+                    const genderBlocked = noGenderRows.length > 0;
+                    const ready = missingRequired.length === 0 && !genderBlocked;
 
                     // 매핑 행: 내 파일 열 → 분반이 쓰는 이름 + 상태
                     const FIELDS = [
@@ -2057,7 +2099,7 @@ ${!data.studentData ? '\n⚠️ 구버전 파일: 학생 데이터 없음 (분�
                         { key: '번호', label: '번호', req: true,  desc: '반 안 출석번호 (동명이인 식별)' },
                         { key: '성명', label: '성명', req: true,  desc: '학생 이름' },
                         { key: '성적', label: '기준성적', req: true, desc: '분반 배치 기준 점수' },
-                        { key: '성별', label: '성별', req: false, desc: '성비 균형용 (없어도 됨)' },
+                        { key: '성별', label: '성별', req: isCoed, desc: isCoed ? '남녀공학은 필수 (남학교·여학교는 없어도 됨)' : '남학교·여학교는 없어도 됨' },
                         { key: '학년', label: '학년', req: false, desc: '없으면 학번/기본값으로 판단' },
                         { key: '학번', label: '학번(통째)', req: false, desc: '한 칸에 학년+반+번호가 붙은 경우' },
                     ];
@@ -2097,9 +2139,25 @@ ${!data.studentData ? '\n⚠️ 구버전 파일: 학생 데이터 없음 (분�
                                                 </div>
                                             )}
                                         </>
-                                    ) : (
+                                    ) : missingRequired.length > 0 ? (
                                         <div style={{ fontSize: '16px', fontWeight: '700', color: '#e65100' }}>
                                             ⚠️ 아직 분반할 수 없어요 — 아래에서 <strong>{missingRequired.join(', ')}</strong> 열을 지정해 주세요.
+                                            {missingRequired.includes('성별') && (
+                                                <div style={{ fontSize: '13px', fontWeight: '600', marginTop: '6px' }}>
+                                                    남녀공학은 성비를 맞추려면 성별이 꼭 필요합니다. 남학교·여학교라면 아래 「성별 구성」에서 바꿔 주세요.
+                                                </div>
+                                            )}
+                                        </div>
+                                    ) : (
+                                        <div style={{ fontSize: '16px', fontWeight: '700', color: '#e65100' }}>
+                                            ⚠️ 성별이 비어 있는 학생이 {noGenderRows.length}명 있어요 — 파일에 성별(남/여)을 채운 뒤 다시 올려 주세요.
+                                            <div style={{ fontSize: '13px', fontWeight: '600', marginTop: '6px', color: '#bf360c' }}>
+                                                {noGenderRows.slice(0, 10).map(s => `${s.반}반 ${s.번호}번 ${s.성명}`).join(' · ')}
+                                                {noGenderRows.length > 10 && ` 외 ${noGenderRows.length - 10}명`}
+                                            </div>
+                                            <div style={{ fontSize: '12px', fontWeight: '500', marginTop: '6px', color: '#666' }}>
+                                                남녀공학은 성비를 맞추려면 모든 학생의 성별이 필요합니다. 남학교·여학교라면 아래 「성별 구성」에서 바꿔 주세요.
+                                            </div>
                                         </div>
                                     )}
                                 </div>
@@ -2306,7 +2364,7 @@ ${!data.studentData ? '\n⚠️ 구버전 파일: 학생 데이터 없음 (분�
                                             cursor: ready ? 'pointer' : 'not-allowed',
                                             boxShadow: ready ? '0 2px 10px rgba(46,125,50,0.4)' : 'none',
                                         }}>
-                                        {ready ? `✅ ${targetGrade}학년 → ${targetGrade + 1}학년 분반 시작 (${targetCount}명)` : '필수 열을 먼저 지정하세요'}
+                                        {ready ? `✅ ${targetGrade}학년 → ${targetGrade + 1}학년 분반 시작 (${targetCount}명)` : (missingRequired.length > 0 ? '필수 열을 먼저 지정하세요' : '성별 빈칸을 먼저 채워 주세요')}
                                     </button>
                                 </div>
                             </div>
@@ -2365,8 +2423,8 @@ ${!data.studentData ? '\n⚠️ 구버전 파일: 학생 데이터 없음 (분�
                         }}>
                             <div style={{ fontSize: '28px', flexShrink: 0 }}>🔒</div>
                             <div>
-                                <div style={{ fontSize: '15px', fontWeight: '800', color: '#1e293b', marginBottom: '3px' }}>교무실 나이스 PC 안심</div>
-                                <div style={{ fontSize: '13px', color: '#64748b', lineHeight: '1.4' }}>인터넷 연결 없이도 100% 동작! 학생 명단이 외부로 절대 나가지 않아요</div>
+                                <div style={{ fontSize: '15px', fontWeight: '800', color: '#1e293b', marginBottom: '3px' }}>교무실 PC에서 안심</div>
+                                <div style={{ fontSize: '13px', color: '#64748b', lineHeight: '1.4' }}>올린 명단은 이 PC의 브라우저 안에서 처리하며, 외부 서버로 보내지 않습니다</div>
                             </div>
                         </div>
 
@@ -2381,8 +2439,8 @@ ${!data.studentData ? '\n⚠️ 구버전 파일: 학생 데이터 없음 (분�
                         }}>
                             <div style={{ fontSize: '28px', flexShrink: 0 }}>⚖️</div>
                             <div>
-                                <div style={{ fontSize: '15px', fontWeight: '800', color: '#1e293b', marginBottom: '3px' }}>성적·성비·요주의 학생 균등</div>
-                                <div style={{ fontSize: '13px', color: '#64748b', lineHeight: '1.4' }}>누구 하나 독박 쓰지 않도록, 사이좋게 공평하게 섞어드립니다</div>
+                                <div style={{ fontSize: '15px', fontWeight: '800', color: '#1e293b', marginBottom: '3px' }}>성적·성비 균형, 분리 학생 확인</div>
+                                <div style={{ fontSize: '13px', color: '#64748b', lineHeight: '1.4' }}>성적과 성비는 고르게 배정하고, 분리할 학생이 같은 반이면 표시합니다</div>
                             </div>
                         </div>
 
@@ -2397,8 +2455,8 @@ ${!data.studentData ? '\n⚠️ 구버전 파일: 학생 데이터 없음 (분�
                         }}>
                             <div style={{ fontSize: '28px', flexShrink: 0 }}>⚡</div>
                             <div>
-                                <div style={{ fontSize: '15px', fontWeight: '800', color: '#1e293b', marginBottom: '3px' }}>엑셀만 넣으면 1초 완성</div>
-                                <div style={{ fontSize: '13px', color: '#64748b', lineHeight: '1.4' }}>가입도 설치도 없이 바로 클릭 한 번으로 끝내세요 (샘플 194명 내장)</div>
+                                <div style={{ fontSize: '15px', fontWeight: '800', color: '#1e293b', marginBottom: '3px' }}>설치 없이 바로 사용</div>
+                                <div style={{ fontSize: '13px', color: '#64748b', lineHeight: '1.4' }}>엑셀·CSV 명단을 올리면 1차 배정까지 바로 진행합니다</div>
                             </div>
                         </div>
                     </div>
@@ -2429,7 +2487,7 @@ ${!data.studentData ? '\n⚠️ 구버전 파일: 학생 데이터 없음 (분�
                                 🚀 시작하기
                             </div>
                             <p style={{ fontSize: '15.5px', color: '#64748b', marginBottom: '22px', lineHeight: '1.5' }}>
-                                설치나 회원가입 없이, 샘플 명단으로 바로 둘러보거나 우리 학교 엑셀 명단을 올려주세요.
+                                우리 학교 엑셀 명단을 올려 시작하세요. 설치나 회원가입은 필요 없습니다.
                             </p>
 
                             {/* 직전 작업 이어하기 버튼 (데이터가 있을 때 최상단 노출) */}
@@ -2462,32 +2520,7 @@ ${!data.studentData ? '\n⚠️ 구버전 파일: 학생 데이터 없음 (분�
                                 </button>
                             )}
 
-                            {/* 1순위: 샘플 체험 버튼 (글자 18px 큼직) */}
-                            <button
-                                onClick={() => loadSampleDemo({ schoolType, genderMode, idFormat, gradeTransition })}
-                                style={{
-                                    width: '100%',
-                                    padding: '17px 24px',
-                                    background: 'linear-gradient(135deg, #7c3aed 0%, #6d28d9 100%)',
-                                    color: 'white',
-                                    border: 'none',
-                                    borderRadius: '14px',
-                                    fontWeight: '800',
-                                    fontSize: '18px',
-                                    cursor: 'pointer',
-                                    boxShadow: '0 6px 20px rgba(124, 58, 237, 0.35)',
-                                    display: 'flex',
-                                    alignItems: 'center',
-                                    justifyContent: 'center',
-                                    gap: '10px',
-                                    marginBottom: '14px',
-                                    transition: 'transform 0.15s, box-shadow 0.15s'
-                                }}
-                            >
-                                <span>✨ 194명 실제 샘플로 1초 만에 바로 체험하기 (클릭)</span>
-                            </button>
-
-                            {/* 2순위: 엑셀 파일 업로드 버튼 */}
+                            {/* 주 버튼: 엑셀 파일 업로드 */}
                             <label style={{
                                 display: 'flex',
                                 alignItems: 'center',
@@ -2514,7 +2547,27 @@ ${!data.studentData ? '\n⚠️ 구버전 파일: 학생 데이터 없음 (분�
                                 📥 또는 엑셀 파일을 여기로 끌어다 놓으셔도 돼요
                             </p>
 
-                            {/* 파일 필수 4개 항목 친절 안내 */}
+                            {/* 보조 버튼: 가상 샘플 체험 */}
+                            <button
+                                onClick={() => loadSampleDemo({ schoolType, genderMode, idFormat, gradeTransition })}
+                                style={{
+                                    width: '100%',
+                                    padding: '12px 24px',
+                                    background: 'white',
+                                    color: '#5b21b6',
+                                    border: '1.5px solid #c4b5fd',
+                                    borderRadius: '12px',
+                                    fontWeight: '700',
+                                    fontSize: '15px',
+                                    cursor: 'pointer',
+                                    marginTop: '10px',
+                                    marginBottom: '18px'
+                                }}
+                            >
+                                샘플 명단(194명)으로 먼저 체험하기
+                            </button>
+
+                            {/* 파일 필수 항목 안내 (공학은 성별 필수) */}
                             <div style={{
                                 padding: '18px 22px',
                                 background: 'linear-gradient(135deg, #fffbeb 0%, #fef3c7 100%)',
@@ -2523,10 +2576,13 @@ ${!data.studentData ? '\n⚠️ 구버전 파일: 학생 데이터 없음 (분�
                                 marginBottom: '20px'
                             }}>
                                 <div style={{ fontSize: '16px', fontWeight: '800', color: '#b45309', marginBottom: '6px' }}>
-                                    📋 엑셀 파일에는 딱 4개만 있으면 돼요!
+                                    📋 엑셀 파일에 이 열들이 있어야 해요!
                                 </div>
-                                <div style={{ fontSize: '24px', fontWeight: '800', color: '#1e3a8a', letterSpacing: '0.5px', marginBottom: '8px' }}>
-                                    반 · 번호 · 성명 · 기준성적
+                                <div style={{ fontSize: '24px', fontWeight: '800', color: '#1e3a8a', letterSpacing: '0.5px', marginBottom: '4px' }}>
+                                    반 · 번호 · 성명 · 기준성적 · 성별
+                                </div>
+                                <div style={{ fontSize: '14px', color: '#b45309', fontWeight: '700', marginBottom: '8px' }}>
+                                    👫 남녀공학은 모든 학생의 성별(남/여)이 있어야 분반할 수 있어요. 남학교·여학교는 성별 없이도 됩니다.
                                 </div>
                                 <div style={{ fontSize: '14px', color: '#78350f', lineHeight: '1.5' }}>
                                     ✨ 열 이름이 '이름', '점수'처럼 조금 달라도 <strong>알아서 척척 알아봅니다!</strong> 업로드 후 확인 화면에서 직접 맞출 수도 있어요 😊
@@ -2680,20 +2736,6 @@ ${!data.studentData ? '\n⚠️ 구버전 파일: 학생 데이터 없음 (분�
                                         분리대상 샘플.xlsx
                                     </a>
                                 </div>
-                                <button
-                                    type="button"
-                                    onClick={() => setShowDiagnostics(true)}
-                                    style={{
-                                        background: 'none',
-                                        border: 'none',
-                                        color: '#94a3b8',
-                                        fontSize: '12px',
-                                        cursor: 'pointer',
-                                        textDecoration: 'underline'
-                                    }}
-                                >
-                                    🧪 108개 환경 검증기 열기
-                                </button>
                             </div>
                         </div>
 
@@ -2933,8 +2975,7 @@ ${!data.studentData ? '\n⚠️ 구버전 파일: 학생 데이터 없음 (분�
                         <button
                             onClick={() => {
                                 const next = !balanceGender;
-                                setBalanceGender(next);
-                                executeAssignment(studentData, numClasses, next);
+                                if (executeAssignment(studentData, numClasses, next)) setBalanceGender(next);
                             }}
                             style={{
                                 padding: '9px 13px',
